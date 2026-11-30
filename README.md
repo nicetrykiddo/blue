@@ -17,8 +17,8 @@ bruh
 
 ## Discord (optional)
 
-Blue supports Discord CTF slash commands, Join/Leave buttons, shared event and
-participant storage, daily digests, and start reminders. Telegram remains
+Blue supports Discord CTF slash commands, Join/Leave buttons, a shared event
+catalogue, separate participant storage, daily digests, and start reminders. Telegram remains
 required and continues to use its existing webhook. No additional Go dependencies.
 
 1. Create an application and bot at https://discord.com/developers/applications.
@@ -35,8 +35,11 @@ required and continues to use its existing webhook. No additional Go dependencie
    /ctf id, /ctfroster id, /imout id, /ctfhelp or admin-only /ctfsync.
 
 The first five events are shown per list. Discord delivery deduplication is
-independent of Telegram. A shared roster identifies Discord users separately
-from Telegram users; cross-platform account linking is not implemented.
+independent of Telegram. Discord uses discord_ctf_participants and
+discord_deliveries; Telegram uses its existing tables. The CTF event catalogue
+is shared, but votes, roster counts, reminders and platform user IDs are not.
+On startup, existing negative Discord IDs are moved atomically into the new
+roster with positive IDs; existing Telegram votes remain untouched.
 Discord forum posts, manual event editing/creation, and live refresh of already
 posted buttons or Telegram topics from Discord actions are not implemented.
 Discord reminders are sent to the configured text channel and mention its

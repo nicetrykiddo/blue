@@ -23,7 +23,7 @@ func TestDiscordSignature(t *testing.T) {
 
 func TestDiscordRosterID(t *testing.T) {
 	id, err := discordRosterID("123456789012345678")
-	if err != nil || id != -123456789012345678 { t.Fatalf("unexpected ID %d: %v", id, err) }
+	if err != nil || id != 123456789012345678 { t.Fatalf("unexpected ID %d: %v", id, err) }
 	for _, s := range []string{"", "0", "-1", "0123", "x", "9223372036854775808"} {
 		if _, err := discordRosterID(s); err == nil { t.Fatalf("accepted %q", s) }
 	}

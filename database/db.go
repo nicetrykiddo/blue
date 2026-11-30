@@ -109,6 +109,25 @@ func (db *DB) createTables() error {
 		PRIMARY KEY (ctf_event_id, reminder_key)
 	);
 
+	CREATE TABLE IF NOT EXISTS discord_ctf_participants (
+		ctf_event_id INT REFERENCES ctf_events(id) ON DELETE CASCADE,
+		user_id BIGINT CHECK (user_id > 0),
+		username TEXT,
+		first_name TEXT,
+		last_name TEXT,
+		joined_at TIMESTAMPTZ DEFAULT NOW(),
+		PRIMARY KEY (ctf_event_id, user_id)
+	);
+
+	-- Migrate legacy Discord votes atomically, preserving Telegram votes.
+	WITH moved AS (
+		DELETE FROM ctf_participants WHERE user_id < 0
+		RETURNING ctf_event_id, user_id, username, first_name, last_name, joined_at
+	)
+	INSERT INTO discord_ctf_participants (ctf_event_id, user_id, username, first_name, last_name, joined_at)
+	SELECT ctf_event_id, -user_id, username, first_name, last_name, joined_at FROM moved
+	ON CONFLICT (ctf_event_id, user_id) DO NOTHING;
+
 	CREATE TABLE IF NOT EXISTS discord_deliveries (
 		delivery_key TEXT PRIMARY KEY,
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

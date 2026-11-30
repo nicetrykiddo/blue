@@ -52,14 +52,13 @@ type discordInteraction struct {
 	} `json:"data"`
 }
 
-// Discord snowflakes are represented as negative IDs in the existing shared
-// roster. Telegram user IDs are positive. Accounts are not linked automatically.
+// Discord snowflakes are stored as positive IDs in a Discord-only roster.
 func discordRosterID(s string) (int64, error) {
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != s {
 		return 0, errors.New("invalid Discord ID")
 	}
-	return -n, nil
+	return n, nil
 }
 
 func StartDiscord(ctx context.Context, mux *http.ServeMux) error {
@@ -160,7 +159,7 @@ func (d *discordService) register() {
 		discordCommand("livectfs", "Show live CTFs"),
 		discordCommand("upcomingctfs", "Show upcoming CTFs", days),
 		discordCommand("ctf", "Show CTF details and participation buttons", id),
-		discordCommand("ctfroster", "Show the shared CTF roster", id),
+		discordCommand("ctfroster", "Show the Discord CTF roster", id),
 		discordCommand("imout", "Leave a CTF", id),
 		discordCommand("ctfhelp", "Show Blue CTF commands"),
 		discordCommand("ctfsync", "Send the CTF digest now (Blue admins)"),
@@ -299,12 +298,12 @@ func discordEvents(live bool, days int) ([]database.CTFEvent, error) {
 		if _, err := refreshEventsIfStale("live", now.AddDate(0, 0, -7), now.AddDate(0, 0, 1), 100); err != nil {
 			log.Printf("Discord CTF refresh: %v", err)
 		}
-		return db.ListLiveCTFEvents(now.UTC(), 5)
+		return db.ListDiscordLiveCTFEvents(now.UTC(), 5)
 	}
 	if _, err := refreshEventsIfStale(fmt.Sprintf("discord-upcoming-%d", days), now.Add(-2*time.Hour), now.AddDate(0, 0, days), 100); err != nil {
 		log.Printf("Discord CTF refresh: %v", err)
 	}
-	return db.ListUpcomingCTFEvents(now.UTC(), now.AddDate(0, 0, days).UTC(), 5)
+	return db.ListDiscordUpcomingCTFEvents(now.UTC(), now.AddDate(0, 0, days).UTC(), 5)
 }
 
 func (d *discordService) dispatch(i discordInteraction) map[string]any {
@@ -343,17 +342,17 @@ func (d *discordService) dispatch(i discordInteraction) map[string]any {
 		}
 		return discordEventMessage(title, events)
 	case "ctf":
-		e, err := db.GetCTFEvent(id)
+		e, err := db.GetDiscordCTFEvent(id)
 		if err != nil {
 			return discordText("CTF not found.")
 		}
 		return discordEventMessage("CTF details", []database.CTFEvent{*e})
 	case "ctfroster":
-		e, err := db.GetCTFEvent(id)
+		e, err := db.GetDiscordCTFEvent(id)
 		if err != nil {
 			return discordText("CTF not found.")
 		}
-		users, err := db.ListCTFParticipants(id)
+		users, err := db.ListDiscordCTFParticipants(id)
 		if err != nil {
 			return discordText("Could not load roster.")
 		}
@@ -362,9 +361,7 @@ func (d *discordService) dispatch(i discordInteraction) map[string]any {
 			name := strings.TrimSpace(u.FirstName+" "+u.LastName)
 			if name == "" { name = u.Username }
 			if name == "" { name = strconv.FormatInt(u.UserID, 10) }
-			platform := "Telegram"
-			if u.UserID < 0 { platform = "Discord" }
-			lines = append(lines, "- "+discordLimit(name, 80)+" ("+platform+")")
+			lines = append(lines, "- "+discordLimit(name, 80))
 		}
 		return discordText(strings.Join(lines, "\n"))
 	case "imout":
@@ -381,7 +378,7 @@ func (d *discordService) dispatch(i discordInteraction) map[string]any {
 		}
 		return discordText("Digest sent.")
 	case "ctfhelp":
-		return discordText("/livectfs · /upcomingctfs [days] · /ctf id · /ctfroster id · /imout id\nUse Join/Leave buttons. Telegram and Discord share events and participation counts.")
+		return discordText("/livectfs · /upcomingctfs [days] · /ctf id · /ctfroster id · /imout id\nUse Join/Leave buttons. Telegram and Discord share the event catalogue, but have separate rosters.")
 	default:
 		return discordText("Unknown command.")
 	}
@@ -392,7 +389,7 @@ func (d *discordService) participate(u discordUser, eventID int, join bool) map[
 	if err != nil {
 		return discordText("Invalid user.")
 	}
-	e, err := db.GetCTFEvent(eventID)
+	e, err := db.GetDiscordCTFEvent(eventID)
 	if err != nil {
 		return discordText("CTF not found.")
 	}
@@ -404,9 +401,9 @@ func (d *discordService) participate(u discordUser, eventID int, join bool) map[
 	if join {
 		name := u.GlobalName
 		if name == "" { name = u.Username }
-		changed, count, err = db.AddCTFParticipant(eventID, id, u.Username, name, "")
+		changed, count, err = db.AddDiscordCTFParticipant(eventID, id, u.Username, name, "")
 	} else {
-		changed, count, err = db.RemoveCTFParticipant(eventID, id)
+		changed, count, err = db.RemoveDiscordCTFParticipant(eventID, id)
 	}
 	if err != nil {
 		return discordText("Could not update roster.")
@@ -474,7 +471,7 @@ func (d *discordService) remind(now time.Time) {
 		return
 	}
 	until := now.Add(time.Duration(cfg.CTFReminderMinutes)*time.Minute)
-	events, err := db.ListUpcomingCTFEvents(now.UTC(), until.UTC(), 100)
+	events, err := db.ListDiscordUpcomingCTFEvents(now.UTC(), until.UTC(), 100)
 	if err != nil {
 		log.Printf("Discord reminders: %v", err)
 		return
@@ -483,14 +480,14 @@ func (d *discordService) remind(now time.Time) {
 		if !e.StartTime.After(now) {
 			continue
 		}
-		people, err := db.ListCTFParticipants(e.ID)
+		people, err := db.ListDiscordCTFParticipants(e.ID)
 		if err != nil {
 			continue
 		}
 		ids, mentions := []string{}, []string{}
 		for _, p := range people {
-			if p.UserID < 0 && len(ids) < 40 {
-				id := strconv.FormatInt(-p.UserID, 10)
+			if p.UserID > 0 && len(ids) < 40 {
+				id := strconv.FormatInt(p.UserID, 10)
 				ids = append(ids, id)
 				mentions = append(mentions, "<@"+id+">")
 			}
