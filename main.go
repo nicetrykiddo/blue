@@ -82,6 +82,9 @@ func main() {
 
 	shutdownSignal, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
+	if err := ctf.StartDiscord(shutdownSignal, mux); err != nil {
+		log.Printf("Discord disabled: %v", err)
+	}
 	go func() {
 		<-shutdownSignal.Done()
 		log.Println("Received shutdown signal...")

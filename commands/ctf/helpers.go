@@ -159,6 +159,9 @@ func participantMention(participant database.CTFParticipant) string {
 	if name == "" {
 		name = strconv.FormatInt(participant.UserID, 10)
 	}
+	if participant.UserID < 0 {
+		return safe(name) + " (Discord)"
+	}
 	return fmt.Sprintf("<a href=\"tg://user?id=%d\">%s</a>", participant.UserID, safe(name))
 }
 

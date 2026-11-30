@@ -109,6 +109,11 @@ func (db *DB) createTables() error {
 		PRIMARY KEY (ctf_event_id, reminder_key)
 	);
 
+	CREATE TABLE IF NOT EXISTS discord_deliveries (
+		delivery_key TEXT PRIMARY KEY,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+
 	CREATE TABLE IF NOT EXISTS reaction_emojis (
 		custom_emoji_id TEXT PRIMARY KEY,
 		added_by BIGINT NOT NULL,
