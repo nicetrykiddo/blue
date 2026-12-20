@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -32,24 +33,40 @@ type ctftimeEvent struct {
 	Finish       string `json:"finish"`
 }
 
+type ctfRefreshFailure struct {
+	at  time.Time
+	err error
+}
+
 var ctfSync = struct {
 	sync.Mutex
-	last map[string]time.Time
-}{last: make(map[string]time.Time)}
+	last   map[string]time.Time
+	failed map[string]ctfRefreshFailure
+}{last: make(map[string]time.Time), failed: make(map[string]ctfRefreshFailure)}
 
 func refreshUpcomingEvents(now time.Time, days int, limit int) ([]database.CTFEvent, error) {
 	return refreshEvents(now.Add(-2*time.Hour), now.AddDate(0, 0, days), limit)
 }
 
 func refreshEventsIfStale(key string, start, finish time.Time, limit int) ([]database.CTFEvent, error) {
+	return refreshEventsWithAge(key, start, finish, limit, 15*time.Minute)
+}
+
+func refreshEventsWithAge(key string, start, finish time.Time, limit int, maxAge time.Duration) ([]database.CTFEvent, error) {
 	ctfSync.Lock()
 	defer ctfSync.Unlock()
-	if time.Since(ctfSync.last[key]) < 15*time.Minute {
+	if failure := ctfSync.failed[key]; time.Since(failure.at) < time.Minute {
+		return nil, failure.err
+	}
+	if time.Since(ctfSync.last[key]) < maxAge {
 		return nil, nil
 	}
 	events, err := refreshEvents(start, finish, limit)
 	if err == nil {
 		ctfSync.last[key] = time.Now()
+		delete(ctfSync.failed, key)
+	} else {
+		ctfSync.failed[key] = ctfRefreshFailure{at: time.Now(), err: err}
 	}
 	return events, err
 }
@@ -90,63 +107,91 @@ func fetchCTFTimeEvents(ctx context.Context, start, finish time.Time, limit int)
 	values.Set("start", strconv.FormatInt(start.Unix(), 10))
 	values.Set("finish", strconv.FormatInt(finish.Unix(), 10))
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, ctftimeEventsURL+"?"+values.Encode(), nil)
-	if err != nil {
-		return nil, err
-	}
-	request.Header.Set("User-Agent", "maple/1.0")
-	request.Header.Set("Accept", "application/json")
-
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return nil, err
-	}
-	defer response.Body.Close()
-
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, fmt.Errorf("ctftime returned HTTP %d", response.StatusCode)
-	}
-
 	var remote []ctftimeEvent
-	if err := json.NewDecoder(response.Body).Decode(&remote); err != nil {
+	if err := readCTFTime(ctx, ctftimeEventsURL+"?"+values.Encode(), &remote); err != nil {
 		return nil, err
 	}
-
 	events := make([]database.CTFEvent, 0, len(remote))
 	for _, item := range remote {
 		if item.Onsite {
 			continue
 		}
-
-		startTime, err := time.Parse(time.RFC3339, item.Start)
+		event, err := item.event()
 		if err != nil {
-			log.Printf("Skipping CTFtime event %q with bad start time: %v", item.Title, err)
+			log.Printf("Skipping CTFtime event %q: %v", item.Title, err)
 			continue
 		}
-		finishTime, err := time.Parse(time.RFC3339, item.Finish)
-		if err != nil {
-			log.Printf("Skipping CTFtime event %q with bad finish time: %v", item.Title, err)
-			continue
-		}
-
-		events = append(events, database.CTFEvent{
-			CTFTimeID:           sql.NullInt64{Int64: int64(item.ID), Valid: true},
-			Source:              "ctftime",
-			Title:               strings.TrimSpace(item.Title),
-			Description:         strings.TrimSpace(item.Description),
-			URL:                 strings.TrimSpace(item.URL),
-			CTFTimeURL:          strings.TrimSpace(item.CTFTimeURL),
-			Format:              strings.TrimSpace(item.Format),
-			Prizes:              strings.TrimSpace(item.Prizes),
-			Restrictions:        strings.TrimSpace(item.Restrictions),
-			Location:            strings.TrimSpace(item.Location),
-			Logo:                strings.TrimSpace(item.Logo),
-			Onsite:              item.Onsite,
-			CTFTimeParticipants: item.Participants,
-			StartTime:           startTime,
-			FinishTime:          finishTime,
-		})
+		events = append(events, event)
 	}
-
 	return events, nil
+}
+
+func readCTFTime(ctx context.Context, endpoint string, out any) error {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("User-Agent", "OtterCopper/1.0")
+	request.Header.Set("Accept", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("ctftime returned HTTP %d", response.StatusCode)
+	}
+	return json.NewDecoder(io.LimitReader(response.Body, 8<<20)).Decode(out)
+}
+
+func (item ctftimeEvent) event() (database.CTFEvent, error) {
+	startTime, startErr := time.Parse(time.RFC3339, item.Start)
+	finishTime, finishErr := time.Parse(time.RFC3339, item.Finish)
+	if item.ID <= 0 || startErr != nil || finishErr != nil || !finishTime.After(startTime) || strings.TrimSpace(item.Title) == "" {
+		return database.CTFEvent{}, fmt.Errorf("invalid event details")
+	}
+	return database.CTFEvent{
+		CTFTimeID:           sql.NullInt64{Int64: int64(item.ID), Valid: true},
+		Source:              "ctftime",
+		Title:               strings.TrimSpace(item.Title),
+		Description:         strings.TrimSpace(item.Description),
+		URL:                 strings.TrimSpace(item.URL),
+		CTFTimeURL:          strings.TrimSpace(item.CTFTimeURL),
+		Format:              strings.TrimSpace(item.Format),
+		Prizes:              strings.TrimSpace(item.Prizes),
+		Restrictions:        strings.TrimSpace(item.Restrictions),
+		Location:            strings.TrimSpace(item.Location),
+		Logo:                strings.TrimSpace(item.Logo),
+		Onsite:              item.Onsite,
+		CTFTimeParticipants: item.Participants,
+		StartTime:           startTime,
+		FinishTime:          finishTime,
+	}, nil
+}
+
+func refreshCTFTimeEvent(ctx context.Context, id int64) error {
+	key := "event:" + strconv.FormatInt(id, 10)
+	ctfSync.Lock()
+	defer ctfSync.Unlock()
+	if time.Since(ctfSync.last[key]) < time.Minute {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	var remote ctftimeEvent
+	if err := readCTFTime(ctx, ctftimeEventsURL+strconv.FormatInt(id, 10)+"/", &remote); err != nil {
+		return err
+	}
+	event, err := remote.event()
+	if err != nil {
+		return err
+	}
+	if event.CTFTimeID.Int64 != id {
+		return fmt.Errorf("CTFtime returned a different event")
+	}
+	if _, err := db.UpsertCTFEvent(&event); err != nil {
+		return err
+	}
+	ctfSync.last[key] = time.Now()
+	return nil
 }

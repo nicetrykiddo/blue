@@ -28,10 +28,11 @@ type CTFEvent struct {
 }
 
 type CTFParticipant struct {
-	UserID    int64
-	Username  string
-	FirstName string
-	LastName  string
+	Registered bool
+	UserID     int64
+	Username   string
+	FirstName  string
+	LastName   string
 }
 
 func (db *DB) UpsertCTFEvent(event *CTFEvent) (*CTFEvent, error) {
@@ -90,8 +91,18 @@ func (db *DB) UpsertCTFEvent(event *CTFEvent) (*CTFEvent, error) {
 		return db.GetCTFEvent(id)
 	}
 
+	id, err := insertManualCTF(db.conn, event)
+	if err != nil {
+		return nil, err
+	}
+	return db.GetCTFEvent(id)
+}
+
+func insertManualCTF(conn interface {
+	QueryRow(string, ...any) *sql.Row
+}, event *CTFEvent) (int, error) {
 	var id int
-	err := db.conn.QueryRow(`
+	err := conn.QueryRow(`
 		INSERT INTO ctf_events (
 			source, title, description, url, ctftime_url, format, prizes,
 			restrictions, location, logo, onsite, ctftime_participants,
@@ -115,11 +126,7 @@ func (db *DB) UpsertCTFEvent(event *CTFEvent) (*CTFEvent, error) {
 		event.StartTime,
 		event.FinishTime,
 	).Scan(&id)
-	if err != nil {
-		return nil, err
-	}
-
-	return db.GetCTFEvent(id)
+	return id, err
 }
 
 func (db *DB) GetCTFEvent(id int) (*CTFEvent, error) {

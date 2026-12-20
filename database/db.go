@@ -119,6 +119,8 @@ func (db *DB) createTables() error {
 		PRIMARY KEY (ctf_event_id, user_id)
 	);
 
+	ALTER TABLE discord_ctf_participants ADD COLUMN IF NOT EXISTS registered BOOLEAN NOT NULL DEFAULT FALSE;
+
 	-- Migrate legacy Discord votes atomically, preserving Telegram votes.
 	WITH moved AS (
 		DELETE FROM ctf_participants WHERE user_id < 0
@@ -127,6 +129,37 @@ func (db *DB) createTables() error {
 	INSERT INTO discord_ctf_participants (ctf_event_id, user_id, username, first_name, last_name, joined_at)
 	SELECT ctf_event_id, -user_id, username, first_name, last_name, joined_at FROM moved
 	ON CONFLICT (ctf_event_id, user_id) DO NOTHING;
+
+	CREATE TABLE IF NOT EXISTS discord_ctf_roles (
+		guild_id TEXT NOT NULL,
+		ctf_event_id INT NOT NULL,
+		role_id TEXT NOT NULL,
+		PRIMARY KEY (guild_id, ctf_event_id),
+		UNIQUE (guild_id, role_id)
+	);
+
+	CREATE TABLE IF NOT EXISTS discord_ctf_posts (
+		guild_id TEXT NOT NULL,
+		ctf_event_id INT NOT NULL REFERENCES ctf_events(id) ON DELETE CASCADE,
+		thread_id TEXT NOT NULL,
+		message_id TEXT NOT NULL,
+		prune_after TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '24 hours'),
+		PRIMARY KEY (guild_id, ctf_event_id),
+		UNIQUE (guild_id, thread_id)
+	);
+
+	CREATE TABLE IF NOT EXISTS discord_ctf_hubs (
+		guild_id TEXT NOT NULL,
+		channel_id TEXT NOT NULL,
+		message_id TEXT NOT NULL,
+		PRIMARY KEY (guild_id, channel_id)
+	);
+
+	CREATE TABLE IF NOT EXISTS discord_ctf_cancellations (
+		guild_id TEXT NOT NULL,
+		ctf_event_id INT NOT NULL REFERENCES ctf_events(id) ON DELETE CASCADE,
+		PRIMARY KEY (guild_id, ctf_event_id)
+	);
 
 	CREATE TABLE IF NOT EXISTS discord_deliveries (
 		delivery_key TEXT PRIMARY KEY,

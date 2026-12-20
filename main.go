@@ -8,6 +8,7 @@ import (
 	"blue/database"
 	"blue/handlers"
 	"context"
+	"encoding/json"
 	"log"
 	"net/http"
 	"os"
@@ -19,6 +20,25 @@ import (
 func main() {
 	cfg := config.Load()
 
+	if len(os.Args) == 3 && os.Args[1] == "--list-events" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		events, err := database.ReadCalendar(ctx, cfg.DatabaseURL, os.Args[2])
+		if err != nil {
+			log.Fatal("Cannot read calendar")
+		}
+		loc, err := time.LoadLocation(cfg.Timezone)
+		if err != nil {
+			log.Fatal("Invalid calendar timezone")
+		}
+		for n := range events {
+			events[n].Start = events[n].Start.In(loc)
+		}
+		if json.NewEncoder(os.Stdout).Encode(events) != nil {
+			log.Fatal("Cannot output calendar")
+		}
+		return
+	}
 	bot := api.NewBot(cfg.BotToken)
 
 	db, err := database.New(cfg.DatabaseURL)

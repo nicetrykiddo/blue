@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Configure one competition without placing credentials on the command line."""
+import argparse
+import getpass
+import json
+import os
+import re
+import sys
+import subprocess
+import tempfile
+from calendar import monthrange
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+def ids(prompt):
+    values = input(prompt).replace(",", " ").split()
+    if any(not re.fullmatch(r"[1-9][0-9]{0,19}", v) for v in values):
+        raise SystemExit("Use numeric Discord IDs.")
+    return values
+
+
+def calendar(guild):
+    try:
+        result = subprocess.run(
+            ["/root/blue/blue", "--list-events", guild], cwd="/root/blue",
+            capture_output=True, timeout=8, check=True,
+        )
+        events = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SystemExit("Could not load the Blue calendar. Check the database connection.")
+    for event in events:
+        event["Title"] = " ".join("".join(
+            ch if ch.isprintable() else " " for ch in event["Title"]
+        ).split())
+    return events
+
+
+def describe(event):
+    date = datetime.fromisoformat(event["Start"].replace("Z", "+00:00"))
+    status = "LIVE · " if event["Live"] else ""
+    return f'{status}{event["Title"]} · {date:%d %b %Y %H:%M %z} · {event["Players"]} joined'
+
+
+def pick(events, query="", listing=False, months=False):
+    if not events:
+        raise SystemExit("No live or upcoming CTFs in Blue yet. Refresh the Discord calendar.")
+    page = 0
+    now = datetime.now(timezone.utc)
+    year, month = divmod(now.month + 1, 12)
+    year += now.year
+    month += 1
+    extended = now.replace(year=year, month=month, day=min(now.day, monthrange(year, month)[1]))
+    while True:
+        end = extended if months else now + timedelta(days=14)
+        label = "Search results" if query else ("Next 2 months" if months else "Next 2 weeks")
+        matches = [e for e in events if (query.casefold() in e["Title"].casefold() if query
+                   else datetime.fromisoformat(e["Start"].replace("Z", "+00:00")) <= end)]
+        if not matches and not query:
+            print(f"{label} · No events. Try --months or search by name.")
+            if listing:
+                return
+        if not matches and query:
+            if listing:
+                raise SystemExit("No matching CTFs.")
+            print("No matches. Returning to the calendar.")
+            query, page = "", 0
+            continue
+        if listing:
+            print(label + (" · Use --months for 2 months" if not months and not query else ""))
+            for event in matches:
+                print(describe(event))
+            return
+        if query and len(matches) == 1:
+            return matches[0]
+        start = page * 12
+        visible = matches[start:start + 12]
+        if visible:
+            print(f"\n{label} · {start + 1}–{start + len(visible)} of {len(matches)}")
+        for n, event in enumerate(visible, 1):
+            print(f"{n:2}. {describe(event)}")
+        pages = " · [n]ext [p]revious" if len(matches) > 12 else ""
+        choice = input(f"Number or name · [w] 2 weeks · [m] 2 months{pages} · [q]uit > ").strip()
+        if choice.casefold() == "q":
+            raise SystemExit(0)
+        if choice.casefold() in ("w", "m"):
+            query, months, page = "", choice.casefold() == "m", 0
+        elif choice.casefold() == "n":
+            if start + 12 < len(matches):
+                page += 1
+        elif choice.casefold() == "p":
+            page = max(0, page - 1)
+        elif choice.isdecimal():
+            if 1 <= int(choice) <= len(visible):
+                return visible[int(choice) - 1]
+            print("Choose a number on this page.")
+        else:
+            query, page = ("" if choice.casefold() == "a" else choice), 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("event", nargs="*", help="CTF name, partial name or legacy event number")
+    parser.add_argument("--months", action="store_true", help="Show the next two months instead of two weeks")
+    parser.add_argument("--list", action="store_true", help="Show matching events without changing anything")
+    parser.add_argument("--guild", help="Discord server ID, defaults to Blue's VPS configuration")
+    args = parser.parse_args()
+    if not args.list and not sys.stdin.isatty():
+        parser.error("Run interactively to configure a CTF or use --list to browse.")
+    guild = args.guild
+    if not guild:
+        for line in Path("/root/blue/.env").read_text().splitlines():
+            if line.startswith("DISCORD_GUILD_ID="):
+                guild = line.partition("=")[2].strip().strip("'\"")
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", guild or ""):
+        parser.error("Supply --guild with the Discord server ID.")
+    query = " ".join(args.event).strip()
+    if query.isdecimal() and not args.list:
+        args.event = int(query)
+        if not 0 < args.event <= 2147483647:
+            parser.error("Invalid event number.")
+    else:
+        selected = pick(calendar(guild), query, args.list, args.months)
+        if args.list:
+            return
+        print("Selected", describe(selected))
+        args.event = selected["ID"]
+    directory = Path("/etc/blue/invites") / guild
+    target = directory / f"{args.event}.json"
+
+    team_details = {}
+    if target.exists():
+        if input("Replace existing invite method? [y/N] ").lower() != "y":
+            return
+        try:
+            existing = json.loads(target.read_text())
+            team_details = {key: existing[key] for key in ("details", "login_url") if key in existing}
+        except (OSError, ValueError, TypeError):
+            raise SystemExit("Could not read existing team details.")
+    site = input("Trusted competition origin (https://…): ").strip().rstrip("/")
+    origin = urlsplit(site)
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+", site) or not origin.hostname:
+        parser.error("Enter an HTTPS origin without a path.")
+    config = dict(site=site, roles=ids("Allowed Discord role IDs (optional): "),
+                  users=ids("Allowed Discord user IDs (optional): "))
+    if guild in config["roles"]:
+        parser.error("Choose a trusted role instead of @everyone.")
+    if not config["roles"] and not config["users"]:
+        print("Only the owner and configured Blue admins can request invites.")
+    mode = input("Detect only [d], CTFd [c], invite API [a], link [m], team code [k]: ").strip().lower()
+    if mode == "c":
+        token = getpass.getpass(f"CTFd captain API token for {site}: ").strip()
+        if not token or any(ch.isspace() for ch in token):
+            parser.error("Missing or invalid token.")
+        config["ctfd_token"] = token
+    elif mode == "a":
+        print("Use only an authorized, repeatable team invitation API on this site.")
+        path = input("Invite endpoint path beginning with /: ").strip()
+        method = input("Method [GET/POST]: ").strip().upper()
+        field = input("JSON field, e.g. data.invite_url: ").strip()
+        kind = input("Result format [url/code]: ").strip().lower()
+        expiry = input("RFC3339 expiry field (blank for fixed lifetime): ").strip()
+        if not re.fullmatch(r"/(?!/)[A-Za-z0-9./_~-]+", path) or method not in ("GET", "POST"):
+            parser.error("Invalid path or method.")
+        if kind not in ("url", "code") or not all(re.fullmatch(r"[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)*", k) for k in (field, expiry or "unused")):
+            parser.error("Invalid format or field.")
+        provider = dict(path=path, method=method, format=kind, field=field)
+        if expiry:
+            provider["expiry_field"] = expiry
+        else:
+            minutes = input("Documented lifetime in minutes: ").strip()
+            if not minutes.isdecimal() or not 10 <= int(minutes) <= 525600:
+                parser.error("Use a lifetime between 10 and 525600 minutes.")
+            provider["ttl_minutes"] = int(minutes)
+        provider["bearer_token"] = getpass.getpass("Provider API bearer token (blank if public): ").strip()
+        config["provider"] = provider
+    elif mode in ("m", "k"):
+        if mode == "k":
+            code = getpass.getpass("Team invitation code (never a login token): ").strip()
+            if not re.fullmatch(r"[A-Za-z0-9._:+/=-]{1,256}", code):
+                parser.error("Invalid invitation code.")
+            config["team_code"] = code
+        else:
+            link = getpass.getpass("Invite URL (never a login link or shared token): ").strip()
+            if len(link) > 512 or not link.startswith(site + "/") or any(ch.isspace() for ch in link):
+                parser.error("Use a same-site invitation URL.")
+            config["invite_url"] = link
+        expiry = datetime.fromisoformat(input("Expires at (YYYY-MM-DD HH:MM UTC): ").strip())
+        if expiry.tzinfo or expiry <= datetime.utcnow():
+            parser.error("Enter a future UTC date and time.")
+        config.update(expires_at=expiry.replace(tzinfo=timezone.utc).isoformat())
+    elif mode != "d":
+        parser.error("Choose d, c, a, m or k.")
+    config.update(team_details)
+    os.umask(0o077)
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=directory, mode="w", delete=False) as f:
+        json.dump(config, f)
+    os.replace(f.name, target)
+    print("Saved. Use Team access after joining the event. No restart needed.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled.")
